@@ -6,6 +6,7 @@
  *         TCA8418 键盘(INT=G11) / 电池 1750mAh, 电压 ADC=G10 / IMU BMI270
  *  环境 : Arduino - M5Stack 开发板包 >= 3.2.2, 选板 "M5Cardputer"
  *         库: M5Cardputer >= 1.1.0, M5Unified >= 0.2.8, M5GFX >= 0.2.10
+ *         Flash Size = 8MB; Partition Scheme = 8M with spiffs (3MB APP/1.5MB SPIFFS)
  *  功能 : 按住 PTT -> 16kHz/16bit 无损 PCM 经 TCP 实时推给 PC ->
  *         PC 端 faster-whisper 转写 -> SendInput 敲进 Windows 光标处
  *
@@ -24,6 +25,8 @@
 #include <esp_wifi.h>
 #include <esp_sleep.h>
 #include <driver/gpio.h>
+#include <lwip/sockets.h>
+#include <errno.h>
 
 /* ----------------------- 首次烧录用的默认值 ----------------------- */
 #define DEF_SSID      "YOUR_WIFI_SSID"
@@ -40,6 +43,8 @@
 #define TAIL_MS         280
 #define MIN_UTT_MS      320
 #define MAX_UTT_MS      60000
+#define RESPONSE_TIMEOUT_MS 45000           /* 45s 未收到识别进度才判定超时 */
+#define RESPONSE_HARD_TIMEOUT_MS 180000     /* 推理线程完全卡死时最多等 3 分钟 */
 #define STAGE_BYTES     (64*1024)           /* 发送 FIFO, 抗 2s Wi-Fi 抖动 */
 
 /* ----------------------------- 行为开关 --------------------------- */
@@ -267,9 +272,13 @@ static IPAddress  srvIp;
 static uint16_t   srvPort = DEF_PORT;
 static bool       srvKnown = false;
 static uint32_t   lastDisc = 0, lastPing = 0, lastRx = 0;
+static bool       linkWasUp = false;
+static bool       linkDropFlag = false;
 
 static inline uint32_t fifoUsed() { return fifoHead - fifoTail; }
 static inline uint32_t fifoFree() { return STAGE_BYTES - fifoUsed(); }
+
+static void netDrain();
 
 static bool fifoPush(const uint8_t* d, uint32_t n) {
   if (fifoFree() < n) return false;
@@ -279,6 +288,8 @@ static bool fifoPush(const uint8_t* d, uint32_t n) {
 }
 static bool sendFrame(uint8_t type, const void* p, uint16_t n) {
   uint8_t h[5] = {'C', 'P', type, (uint8_t)(n & 0xFF), (uint8_t)(n >> 8)};
+  /* 先尽量清空旧数据，保证 STOP/ CANCEL 等控制帧不会被音频挤掉。 */
+  if (fifoFree() < (uint32_t)n + 5) netDrain();
   if (fifoFree() < (uint32_t)n + 5) return false;
   fifoPush(h, 5);
   if (n) fifoPush((const uint8_t*)p, n);
@@ -286,22 +297,32 @@ static bool sendFrame(uint8_t type, const void* p, uint16_t n) {
 }
 static void netDrain() {
   if (!cli.connected()) return;
+  int fd = cli.fd();
+  if (fd < 0) return;
   while (fifoUsed()) {
-    int room = cli.availableForWrite();
-    if (room <= 0) break;
     uint32_t chunk = fifoUsed();
     uint32_t lin   = STAGE_BYTES - (fifoTail % STAGE_BYTES);
     if (chunk > lin) chunk = lin;
-    if (chunk > (uint32_t)room) chunk = room;
-    int w = cli.write(&stage[fifoTail % STAGE_BYTES], chunk);
-    if (w <= 0) break;
+    if (chunk > 4096) chunk = 4096;
+    int w = send(fd, &stage[fifoTail % STAGE_BYTES], chunk, MSG_DONTWAIT);
+    if (w <= 0) {
+      if (w < 0 && errno != EAGAIN && errno != EWOULDBLOCK) cli.stop();
+      break;
+    }
     fifoTail += w;
+  }
+}
+static void resetTxAndCancel() {
+  fifoHead = fifoTail = 0;
+  if (cli.connected()) {
+    sendFrame(F_CANCEL, nullptr, 0);
+    netDrain();
   }
 }
 
 /* 接收解析 */
 static String lastText = "已就绪", statLine = "";
-static uint32_t lastRttMs = 0, sendAt = 0;
+static uint32_t lastRttMs = 0, sendAt = 0, waitProgressAt = 0;
 static String hist[6]; static uint8_t histN = 0;
 static bool  newTextFlag = false;
 
@@ -312,6 +333,7 @@ static char     rxBuf[1024];
 static void onFrame(uint8_t t, char* p, uint16_t n) {
   p[n] = 0;
   lastRx = millis();
+  if (t == R_TEXT || t == R_STAT || t == R_PART) waitProgressAt = lastRx;
   if (t == R_TEXT) {
     lastText = String(p);
     lastRttMs = millis() - sendAt;
@@ -364,7 +386,23 @@ static void discoverTick() {
   udp.endPacket();
 }
 static void netTick() {
-  if (WiFi.status() != WL_CONNECTED) { srvKnown = strlen(cfg.host) > 0; return; }
+  bool connectedAtEntry = cli.connected();
+  if (linkWasUp && !connectedAtEntry) {
+    linkDropFlag = true;
+    fifoHead = fifoTail = 0;
+    rxState = rxGot = 0;
+  }
+  if (WiFi.status() != WL_CONNECTED) {
+    if (connectedAtEntry || linkWasUp) {
+      cli.stop();
+      linkDropFlag = true;
+      fifoHead = fifoTail = 0;
+      rxState = rxGot = 0;
+    }
+    srvKnown = strlen(cfg.host) > 0;
+    linkWasUp = false;
+    return;
+  }
   if (strlen(cfg.host) > 0) { srvIp.fromString(cfg.host); srvPort = cfg.port; srvKnown = true; }
   else if (!srvKnown && rtcSrvIp) { srvIp = IPAddress(rtcSrvIp); srvPort = rtcSrvPort; srvKnown = true; }
   else discoverTick();
@@ -392,6 +430,13 @@ static void netTick() {
   }
   netDrain();
   netPoll();
+  bool connectedAtExit = cli.connected();
+  if (linkWasUp && !connectedAtExit) {
+    linkDropFlag = true;
+    fifoHead = fifoTail = 0;
+    rxState = rxGot = 0;
+  }
+  linkWasUp = connectedAtExit;
 }
 
 /* =====================================================================
@@ -402,13 +447,21 @@ static St st = ST_BOOT;
 static uint32_t recStart = 0, recStop = 0, recBytes = 0;
 static bool tailing = false;
 
-static void startRec() {
-  if (st == ST_REC || !cli.connected()) return;
+static bool startRec() {
+  if (st == ST_REC) return false;
+  if (st == ST_WAIT) { statLine = "识别中，请稍候"; return false; }
+  if (st == ST_SETUP || st == ST_DIAG) return false;
+  if (!cli.connected()) { statLine = "等待服务端连接"; return false; }
   micStart();
   char h[80];
   const char* L[] = {"auto", "zh", "en", "ja"};
   snprintf(h, sizeof(h), "sr=%d;gain=%d;lang=%s;wm=%d", SAMPLE_RATE, micGainDb(), L[cfg.lang & 3], cfg.whisperMode);
-  sendFrame(F_START, h, strlen(h));
+  if (!sendFrame(F_START, h, strlen(h))) {
+    resetTxAndCancel();
+    if (!cfg.handsFree) micStop();
+    statLine = "发送失败，请检查网络";
+    return false;
+  }
   /* 预滚：把按键之前 500 ms 的音频先补进去 */
   uint32_t have = prerollW < PREROLL_SAMP ? prerollW : PREROLL_SAMP;
   uint32_t startPos = (prerollW + PREROLL_SAMP - have) % PREROLL_SAMP;
@@ -416,21 +469,46 @@ static void startRec() {
     uint32_t n = have - sent; if (n > 512) n = 512;
     uint32_t p = (startPos + sent) % PREROLL_SAMP;
     if (p + n > PREROLL_SAMP) n = PREROLL_SAMP - p;
-    sendFrame(F_AUDIO, &preroll[p], n * 2);
+    if (!sendFrame(F_AUDIO, &preroll[p], n * 2)) {
+      resetTxAndCancel();
+      if (!cfg.handsFree) micStop();
+      statLine = "网络拥塞，录音取消";
+      return false;
+    }
     sent += n;
   }
   recStart = millis(); recBytes = have * 2; tailing = false;
   st = ST_REC;
+  statLine = "松开结束，正在采集";
   setCpuFrequencyMhz(240);
   WiFi.setSleep(false);
+  return true;
 }
-static void stopRec(bool cancel) {
-  if (st != ST_REC) return;
+static bool stopRec(bool cancel) {
+  if (st != ST_REC) return false;
   uint32_t dur = millis() - recStart;
-  if (cancel || dur < MIN_UTT_MS) { sendFrame(F_CANCEL, nullptr, 0); st = ST_IDLE; statLine = "取消"; }
-  else { sendFrame(F_STOP, nullptr, 0); sendAt = millis(); st = ST_WAIT; statLine = "识别中…"; }
+  bool sent = false;
+  if (cancel || dur < MIN_UTT_MS) {
+    sent = sendFrame(F_CANCEL, nullptr, 0);
+    if (!sent) resetTxAndCancel();
+    st = ST_IDLE;
+    statLine = sent ? "已取消" : "取消失败，请检查网络";
+  } else {
+    sent = sendFrame(F_STOP, nullptr, 0);
+    if (sent) {
+      sendAt = millis();
+      waitProgressAt = sendAt;
+      st = ST_WAIT;
+      statLine = "识别中，请稍候";
+    } else {
+      resetTxAndCancel();
+      st = ST_IDLE;
+      statLine = "结束帧发送失败";
+    }
+  }
   recStop = millis(); tailing = false;
   WiFi.setSleep(true);
+  return sent;
 }
 
 /* 每 20 ms 一帧：DC 阻断 -> 电平 -> 预滚 -> (录音中) 入 FIFO */
@@ -466,7 +544,14 @@ static void processFrame(int16_t* f) {
   prerollW += FRAME_SAMPLES;
 
   if (st == ST_REC) {
-    if (!sendFrame(F_AUDIO, f, FRAME_SAMPLES * 2)) statLine = "FIFO 满!";
+    if (!sendFrame(F_AUDIO, f, FRAME_SAMPLES * 2)) {
+      resetTxAndCancel();
+      st = ST_IDLE;
+      tailing = false;
+      if (!cfg.handsFree) micStop();
+      WiFi.setSleep(true);
+      statLine = "网络拥塞，录音已取消";
+    }
     recBytes += FRAME_SAMPLES * 2;
     if (millis() - recStart > MAX_UTT_MS) stopRec(false);
   }
@@ -527,6 +612,76 @@ static void screenTick() {
 static M5Canvas ui(&M5Cardputer.Display);
 static bool spriteOk = false;
 
+static size_t utf8SeqLen(uint8_t c) {
+  if ((c & 0x80) == 0) return 1;
+  if ((c & 0xE0) == 0xC0) return 2;
+  if ((c & 0xF0) == 0xE0) return 3;
+  if ((c & 0xF8) == 0xF0) return 4;
+  return 1;
+}
+static uint16_t utf8Count(const String& s) {
+  uint16_t n = 0;
+  for (size_t i = 0; i < s.length(); ) {
+    size_t step = utf8SeqLen((uint8_t)s[i]);
+    if (i + step > s.length()) step = 1;
+    i += step; n++;
+  }
+  return n;
+}
+static size_t utf8PrevStart(const String& s) {
+  size_t i = s.length();
+  if (!i) return 0;
+  do { --i; } while (i && (((uint8_t)s[i] & 0xC0) == 0x80));
+  return i;
+}
+static String fitUtf8Pixels(lgfx::LovyanGFX* g, const String& src, int maxPx,
+                            bool fromTail, bool marker) {
+  String out = src;
+  bool clipped = false;
+  while (out.length() && g->textWidth(out) > maxPx) {
+    if (fromTail) {
+      size_t step = utf8SeqLen((uint8_t)out[0]);
+      if (step > out.length()) step = 1;
+      out.remove(0, step);
+    } else {
+      out.remove(utf8PrevStart(out));
+    }
+    clipped = true;
+  }
+  if (!clipped || !marker) return out;
+  String marked = fromTail ? String("...") + out : out + String("...");
+  while (out.length() && g->textWidth(marked) > maxPx) {
+    if (fromTail) {
+      size_t step = utf8SeqLen((uint8_t)out[0]);
+      if (step > out.length()) step = 1;
+      out.remove(0, step);
+    } else {
+      out.remove(utf8PrevStart(out));
+    }
+    marked = fromTail ? String("...") + out : out + String("...");
+  }
+  return marked;
+}
+static const char* uiHint() {
+  if (statLine.length()) return statLine.c_str();
+  if (st == ST_WIFI) return "正在连接网络…";
+  if (!cli.connected()) return srvKnown ? "正在连接服务端" : "正在搜索服务端";
+  switch (st) {
+    case ST_REC:  return "松开按键结束录音";
+    case ST_WAIT: return "正在识别，请稍候";
+    case ST_SETUP:return "修改后保存设置";
+    case ST_DIAG: return "任意键返回主界面";
+    default:      return cfg.handsFree ? "免提监听中，双击G0切换" : "按住G0或空格开始说话";
+  }
+}
+static void drawChip(lgfx::LovyanGFX* g, int x, int y, int w, const char* text,
+                     uint16_t bg, uint16_t fg) {
+  g->fillRoundRect(x, y, w, 17, 4, bg);
+  g->setFont(&fonts::efontCN_12);
+  g->setTextColor(fg);
+  g->drawString(fitUtf8Pixels(g, String(text), w - 8, false, false), x + 5, y + 2);
+}
+
 static uint16_t lvlColor(float dbfs) {
   if (dbfs > -6)  return TFT_RED;
   if (dbfs > -28) return TFT_GREEN;
@@ -544,110 +699,121 @@ static void drawBatt(lgfx::LovyanGFX* g, int x, int y, uint8_t pct, bool chg) {
 static void drawUI() {
   if (scrState == 2) return;
   lgfx::LovyanGFX* g = spriteOk ? (lgfx::LovyanGFX*)&ui : (lgfx::LovyanGFX*)&M5Cardputer.Display;
-  g->fillScreen(TFT_BLACK);
-  g->setTextFont(&fonts::efontCN_12);
+  g->fillScreen(0x0841);
   g->setTextSize(1);
 
-  /* ---- 顶栏 ---- */
+  /* ---- 顶栏：状态胶囊比一串小字更容易扫读 ---- */
   bool wifiOk = WiFi.status() == WL_CONNECTED;
-  g->setTextColor(wifiOk ? TFT_CYAN : TFT_DARKGREY);
-  g->setCursor(3, 3);
-  g->printf("WiFi%s", wifiOk ? "" : "?");
-  if (wifiOk) { g->setTextColor(TFT_LIGHTGREY); g->setCursor(38, 3); g->printf("%ddBm", WiFi.RSSI()); }
-  g->setTextColor(cli.connected() ? TFT_GREEN : TFT_ORANGE);
-  g->setCursor(88, 3);
-  g->print(cli.connected() ? "LINK" : (srvKnown ? "CONN" : "SEEK"));
+  drawChip(g, 3, 2, 47, wifiOk ? "WiFi" : "离线",
+           wifiOk ? 0x0320 : 0x2104, wifiOk ? TFT_GREEN : TFT_ORANGE);
+  drawChip(g, 53, 2, 67, cli.connected() ? "已连接" : (srvKnown ? "连接中" : "搜索"),
+           cli.connected() ? 0x0320 : 0x2104,
+           cli.connected() ? TFT_GREEN : TFT_ORANGE);
+  g->setFont(&fonts::efontCN_12);
+  g->setTextColor(wifiOk ? TFT_LIGHTGREY : TFT_DARKGREY);
+  g->setCursor(123, 4);
+  g->printf(wifiOk ? "%ddBm" : "--", wifiOk ? WiFi.RSSI() : 0);
 
   uint32_t mv = battMv(st == ST_REC);
   chargeTick(mv);
   uint8_t pct = battPct(mv);
-  drawBatt(g, 178, 2, pct, charging);
+  drawBatt(g, 177, 2, pct, charging);
   g->setTextColor(pct <= 20 ? TFT_ORANGE : TFT_LIGHTGREY);
-  g->setCursor(208, 3); g->printf("%d%%", pct);
-  g->setTextColor(TFT_DARKGREY);
-  g->setCursor(178, 16); g->printf("%lu.%02luV", mv / 1000, (mv % 1000) / 10);
-  g->drawFastHLine(0, 28, 240, 0x2965);
+  g->setCursor(207, 4); g->printf("%d%%", pct);
+  g->drawFastHLine(0, 22, 240, 0x39E7);
 
-  /* ---- 状态区 ---- */
+  /* ---- 主状态 ---- */
   const char* stateTxt[] = {"启动", "连接 Wi-Fi", "待机", "录音中", "识别中", "设置", "诊断"};
   uint16_t stateCol = st == ST_REC ? TFT_RED : (st == ST_WAIT ? TFT_YELLOW : TFT_WHITE);
-  g->setTextFont(&fonts::efontCN_16);
+  g->setFont(&fonts::efontCN_16);
   g->setTextColor(stateCol);
-  g->setCursor(4, 33);
-  g->print(stateTxt[st]);
-  g->setTextFont(&fonts::efontCN_12);
+  g->drawString(stateTxt[st], 4, 27);
+  drawChip(g, 145, 26, 40, cfg.handsFree ? "免提" : "PTT",
+           cfg.handsFree ? 0x4010 : 0x1082, cfg.handsFree ? TFT_MAGENTA : TFT_CYAN);
+  drawChip(g, 189, 26, 47, cfg.whisperMode ? "耳语" : "常规",
+           cfg.whisperMode ? 0x4010 : 0x1082, cfg.whisperMode ? TFT_MAGENTA : TFT_CYAN);
+
+  g->setFont(&fonts::efontCN_12);
   g->setTextColor(TFT_DARKGREY);
-  g->setCursor(4, 53);
+  g->setCursor(4, 47);
   const char* L[] = {"AUTO", "中", "EN", "JA"};
-  g->printf("%s | %s | %s | %ddB", cfg.handsFree ? "免提" : "PTT",
-            cfg.whisperMode ? "耳语增强" : "常规", L[cfg.lang & 3], micGainDb());
+  g->printf("语言 %s    增益 %+ddB", L[cfg.lang & 3], micGainDb());
 
   /* ---- 电平条 ---- */
   float dbp = 20.0f * log10f(lvlPeak + 1e-6f);
   float dbr = 20.0f * log10f(lvlRms + 1e-6f);
   int bw = (int)((dbr + 60.0f) / 60.0f * 232.0f); if (bw < 0) bw = 0; if (bw > 232) bw = 232;
-  g->drawRect(3, 68, 234, 10, 0x39E7);
-  g->fillRect(4, 69, bw, 8, lvlColor(dbr));
+  g->drawRoundRect(3, 62, 234, 11, 3, 0x39E7);
+  g->fillRoundRect(4, 63, bw, 9, 2, lvlColor(dbr));
   int pk = (int)((dbp + 60.0f) / 60.0f * 232.0f); if (pk > 232) pk = 232; if (pk < 0) pk = 0;
-  g->drawFastVLine(4 + pk, 69, 8, TFT_WHITE);
-  if (clipAt && millis() - clipAt < 1200) { g->setTextColor(TFT_RED); g->setCursor(196, 80); g->print("CLIP"); }
+  g->drawFastVLine(4 + pk, 63, 9, TFT_WHITE);
+  if (clipAt && millis() - clipAt < 1200) { g->setTextColor(TFT_RED); g->setCursor(199, 76); g->print("CLIP"); }
   g->setTextColor(TFT_DARKGREY); g->setCursor(3, 80);
-  g->printf("%.0fdBFS  FIFO %lu%%  %s", dbr, (unsigned long)(fifoUsed() * 100 / STAGE_BYTES),
-            gainOk ? "" : "GAIN?");
+  g->printf("%.0fdB  FIFO %lu%%", dbr, (unsigned long)(fifoUsed() * 100 / STAGE_BYTES));
+  if (lastRttMs) { g->setCursor(187, 80); g->printf("%lums", (unsigned long)lastRttMs); }
 
-  /* ---- 结果 ---- */
-  g->drawFastHLine(0, 94, 240, 0x2965);
-  g->setTextColor(TFT_WHITE);
-  g->setTextFont(&fonts::efontCN_14);
-  g->setCursor(3, 98);
-  String t = lastText;
-  if (t.length() > 60) t = t.substring(t.length() - 60);
-  while (t.length() && ((uint8_t)t[0] & 0xC0) == 0x80) t.remove(0, 1);   /* 对齐 UTF-8 边界 */
-  g->print(t);
-
-  /* ---- 底栏 ---- */
-  g->setTextFont(&fonts::efontCN_10);
+  /* ---- 操作提示与结果：中文不再用 10px 字体挤在底栏 ---- */
+  g->setTextColor(TFT_CYAN);
+  g->setFont(&fonts::efontCN_12);
+  g->drawString(fitUtf8Pixels(g, String(uiHint()), 234, false, false), 3, 91);
+  g->drawFastHLine(0, 105, 240, 0x39E7);
   g->setTextColor(TFT_DARKGREY);
-  g->setCursor(3, 124);
-  if (statLine.length()) g->print(statLine);
-  else g->printf("G0/空格=说话  Tab=耳语  Fn+;/.=增益  Fn+W=设置");
-  if (lastRttMs) { g->setCursor(190, 124); g->printf("%lums", (unsigned long)lastRttMs); }
+  g->drawString("最新结果", 3, 107);
+  g->setTextColor(TFT_WHITE);
+  g->setFont(&fonts::efontCN_14);
+  g->drawString(fitUtf8Pixels(g, lastText.length() ? lastText : String("尚无结果"), 183, true, true), 54, 106);
 
   if (spriteOk) ui.pushSprite(0, 0);
 }
 static void drawSetup(int field, String* v) {
   lgfx::LovyanGFX* g = spriteOk ? (lgfx::LovyanGFX*)&ui : (lgfx::LovyanGFX*)&M5Cardputer.Display;
-  g->fillScreen(TFT_BLACK);
-  g->setTextFont(&fonts::efontCN_12);
-  g->setTextColor(TFT_CYAN); g->setCursor(4, 4); g->print("设置  Enter=下一项  Fn+Enter=保存并重连  Fn+`=退出");
-  const char* names[3] = {"SSID", "密码", "服务器IP(空=自动发现)"};
+  g->fillScreen(0x0841);
+  g->setFont(&fonts::efontCN_16);
+  g->setTextColor(TFT_CYAN); g->drawString("网络设置", 4, 2);
+  const char* names[3] = {"SSID", "密码", "服务器"};
   for (int i = 0; i < 3; i++) {
+    int y = 22 + i * 27;
+    g->drawRoundRect(3, y, 234, 23, 3, i == field ? TFT_YELLOW : 0x39E7);
+    g->setFont(&fonts::efontCN_12);
     g->setTextColor(i == field ? TFT_YELLOW : TFT_DARKGREY);
-    g->setCursor(6, 28 + i * 26); g->print(names[i]);
+    g->drawString(names[i], 9, y + 5);
     g->setTextColor(TFT_WHITE);
-    g->setCursor(6, 42 + i * 26);
-    String s = v[i]; if (i == 1) { String m; for (uint16_t k = 0; k < s.length(); k++) m += '*'; s = m; }
-    g->print(s + (i == field ? "_" : ""));
+    String s = v[i];
+    if (i == 1) { String m; for (uint16_t k = 0; k < utf8Count(s); k++) m += '*'; s = m; }
+    s = fitUtf8Pixels(g, s, 150, true, true);
+    g->drawString(s + (i == field ? "_" : ""), 70, y + 5);
   }
-  g->setTextColor(TFT_DARKGREY); g->setCursor(4, 122);
-  g->print("保存只发生一次 NVS 写入");
+  g->setFont(&fonts::efontCN_12);
+  g->setTextColor(TFT_DARKGREY); g->drawString("Enter 下一项   Fn+Enter 保存", 4, 108);
+  g->drawString("Fn+` 退出设置", 4, 122);
   if (spriteOk) ui.pushSprite(0, 0);
 }
 static void drawDiag() {
   lgfx::LovyanGFX* g = spriteOk ? (lgfx::LovyanGFX*)&ui : (lgfx::LovyanGFX*)&M5Cardputer.Display;
-  g->fillScreen(TFT_BLACK);
-  g->setTextFont(&fonts::efontCN_12);
-  g->setTextColor(TFT_CYAN); g->setCursor(4, 4); g->print("诊断  任意键返回");
+  g->fillScreen(0x0841);
+  g->setFont(&fonts::efontCN_16);
+  g->setTextColor(TFT_CYAN); g->drawString("诊断", 4, 2);
+  g->setFont(&fonts::efontCN_12); g->setTextColor(TFT_DARKGREY); g->drawString("任意键返回", 176, 5);
   g->setTextColor(TFT_WHITE);
+  g->setFont(&fonts::efontCN_12);
   int y = 22;
-  g->setCursor(4, y); g->printf("堆内存 %lu / 最低 %lu", (unsigned long)ESP.getFreeHeap(), (unsigned long)ESP.getMinFreeHeap()); y += 15;
-  g->setCursor(4, y); g->printf("IP %s  RSSI %d dBm", WiFi.localIP().toString().c_str(), WiFi.RSSI()); y += 15;
-  g->setCursor(4, y); g->printf("服务器 %s:%u  %s", srvIp.toString().c_str(), srvPort, cli.connected() ? "已连接" : "断开"); y += 15;
+  String line;
+  line = "堆 "; line += (unsigned long)ESP.getFreeHeap(); line += " / 最低 "; line += (unsigned long)ESP.getMinFreeHeap();
+  g->drawString(fitUtf8Pixels(g, line, 232, false, true), 4, y); y += 16;
+  line = "IP "; line += WiFi.localIP().toString(); line += "  RSSI "; line += WiFi.RSSI();
+  g->drawString(fitUtf8Pixels(g, line, 232, false, true), 4, y); y += 16;
+  line = "服务 "; line += srvIp.toString(); line += ":"; line += srvPort; line += "  "; line += (cli.connected() ? "已连接" : "断开");
+  g->drawString(fitUtf8Pixels(g, line, 232, false, true), 4, y); y += 16;
   g->setTextColor(TFT_GREEN);
-  g->setCursor(4, y); g->printf("NVS 累计落盘 %lu 次  待写:%s", (unsigned long)cfg.commits, cfgDirty ? "是" : "否"); y += 15;
+  line = "NVS "; line += (unsigned long)cfg.commits; line += " 次  待写:"; line += (cfgDirty ? "是" : "否");
+  g->drawString(fitUtf8Pixels(g, line, 232, false, true), 4, y); y += 16;
   g->setTextColor(TFT_WHITE);
-  g->setCursor(4, y); g->printf("增益 PGA %ddB + ADC %.1fdB %s", cfg.pga * 3, (cfg.adcVol - 0xBF) * 0.5f, gainOk ? "OK" : "I2C失败"); y += 15;
-  g->setCursor(4, y); g->printf("启动次数 %lu  运行 %lus", (unsigned long)rtcBoots, (unsigned long)(millis() / 1000));
+  line = "增益 "; line += cfg.pga * 3; line += "dB + "; line += String((cfg.adcVol - 0xBF) * 0.5f, 1); line += "dB  "; line += (gainOk ? "OK" : "I2C失败");
+  g->drawString(fitUtf8Pixels(g, line, 232, false, true), 4, y); y += 16;
+  line = "启动 "; line += (unsigned long)rtcBoots; line += "  运行 "; line += (unsigned long)(millis() / 1000); line += "s";
+  g->drawString(fitUtf8Pixels(g, line, 232, false, true), 4, y); y += 16;
+  line = "FIFO "; line += (unsigned long)(fifoUsed() * 100 / STAGE_BYTES); line += "%  RTT "; line += (unsigned long)lastRttMs; line += "ms";
+  g->drawString(fitUtf8Pixels(g, line, 232, false, true), 4, y);
   if (spriteOk) ui.pushSprite(0, 0);
 }
 
@@ -683,8 +849,11 @@ static void enterSetup() {
 }
 static void saveSetup() {
   strncpy(cfg.ssid, setVal[0].c_str(), sizeof(cfg.ssid) - 1);
+  cfg.ssid[sizeof(cfg.ssid) - 1] = 0;
   strncpy(cfg.pass, setVal[1].c_str(), sizeof(cfg.pass) - 1);
+  cfg.pass[sizeof(cfg.pass) - 1] = 0;
   strncpy(cfg.host, setVal[2].c_str(), sizeof(cfg.host) - 1);
+  cfg.host[sizeof(cfg.host) - 1] = 0;
   cfgCommit(true);                       /* 用户显式保存 -> 立即写一次 */
   cli.stop(); srvKnown = false; rtcSrvIp = 0;
   WiFi.disconnect(true, false);
@@ -739,23 +908,23 @@ static void keyTick() {
       switch (c) {
         case ';': if (cfg.pga < 10) { cfg.pga++; applyMicGain(); cfgTouch(); } statLine = "增益 " + String(micGainDb()) + "dB"; break;
         case '.': if (cfg.pga > 0)  { cfg.pga--; applyMicGain(); cfgTouch(); } statLine = "增益 " + String(micGainDb()) + "dB"; break;
-        case ',': cfg.lang = (cfg.lang + 3) % 4; cfgTouch(); break;
-        case '/': cfg.lang = (cfg.lang + 1) % 4; cfgTouch(); break;
+        case ',': cfg.lang = (cfg.lang + 3) % 4; cfgTouch(); statLine = "语言已切换"; break;
+        case '/': cfg.lang = (cfg.lang + 1) % 4; cfgTouch(); statLine = "语言已切换"; break;
         case '`': if (st == ST_REC) stopRec(true); break;
         case 'b': cfg.bright = cfg.bright >= 100 ? 20 : (cfg.bright == 20 ? 50 : (cfg.bright == 50 ? 80 : 100));
                   cfgTouch(); M5Cardputer.Display.setBrightness(map(cfg.bright, 0, 100, 0, 255)); break;
         case 'w': enterSetup(); break;
         case 'd': st = ST_DIAG; break;
         case 's': statLine = cfgCommit(true) ? "已保存" : "无改动"; break;
-        case 'z': sendFrame(F_KEY, "UNDO_LAST", 9); statLine = "撤销上一段"; break;
+        case 'z': statLine = sendFrame(F_KEY, "UNDO_LAST", 9) ? "撤销上一段" : "发送失败"; break;
         case 'r': cfg.recScreen = !cfg.recScreen; cfgTouch(); statLine = cfg.recScreen ? "录音亮屏" : "录音黑屏"; break;
       }
     }
     return;
   }
   if (s.tab) { cfg.whisperMode = !cfg.whisperMode; cfgTouch(); statLine = cfg.whisperMode ? "耳语增强 ON" : "耳语增强 OFF"; }
-  if (s.enter) sendFrame(F_KEY, "ENTER", 5);
-  if (s.del)   sendFrame(F_KEY, "BACKSPACE", 9);
+  if (s.enter) statLine = sendFrame(F_KEY, "ENTER", 5) ? "已发送回车" : "发送失败";
+  if (s.del)   statLine = sendFrame(F_KEY, "BACKSPACE", 9) ? "已发送退格" : "发送失败";
 }
 
 /* =====================================================================
@@ -776,7 +945,7 @@ void setup() {
   spriteOk = ui.createSprite(240, 135) != nullptr;   /* 失败则退化为直接绘制 */
 
   M5Cardputer.Display.fillScreen(TFT_BLACK);
-  M5Cardputer.Display.setTextFont(&fonts::efontCN_14);
+  M5Cardputer.Display.setFont(&fonts::efontCN_14);
   M5Cardputer.Display.setTextColor(TFT_CYAN);
   M5Cardputer.Display.drawString("Whisper Voice Keyboard", 10, 40);
   M5Cardputer.Display.setTextColor(TFT_DARKGREY);
@@ -800,13 +969,42 @@ void loop() {
   keyTick();
   micPump();
   netTick();
+  if ((st == ST_REC || st == ST_WAIT) && !cli.connected()) linkDropFlag = true;
+  if (linkDropFlag) {
+    linkDropFlag = false;
+    if (st == ST_REC || st == ST_WAIT) {
+      bool wasRecording = (st == ST_REC);
+      st = ST_IDLE;
+      tailing = false;
+      if (wasRecording) micStop();
+      WiFi.setSleep(true);
+      statLine = "服务端断开，录音已取消";
+      noteAct();
+    }
+  }
   vadTick();
   cfgTick();
 
   if (st == ST_WIFI && WiFi.status() == WL_CONNECTED) { st = ST_IDLE; statLine = ""; noteAct(); }
   if (st == ST_WIFI && millis() > 20000 && WiFi.status() != WL_CONNECTED && strlen(cfg.ssid) < 2) enterSetup();
-  if (st == ST_WAIT && millis() - sendAt > 15000) { st = ST_IDLE; statLine = "超时"; }
-  if (newTextFlag) { newTextFlag = false; st = ST_IDLE; statLine = ""; noteAct(); }
+  if (st == ST_WAIT && (millis() - waitProgressAt > RESPONSE_TIMEOUT_MS ||
+                        millis() - sendAt > RESPONSE_HARD_TIMEOUT_MS)) {
+    st = ST_IDLE; statLine = "识别超时，请重试"; tailing = false; noteAct();
+  }
+  if (newTextFlag) { newTextFlag = false; st = ST_IDLE; statLine = "识别完成"; noteAct(); }
+
+  static String lastStatSeen;
+  static uint32_t statChangedAt = 0;
+  if (statLine != lastStatSeen) {
+    lastStatSeen = statLine;
+    statChangedAt = millis();
+    uiDirty = true;
+  }
+  if (st == ST_IDLE && statLine.length() && millis() - statChangedAt > 3500) {
+    statLine = "";
+    lastStatSeen = "";
+    uiDirty = true;
+  }
 
   /* 空闲省电：关麦 -> 降频 */
   static uint32_t lastMicUse = 0;

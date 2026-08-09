@@ -58,6 +58,14 @@ def frame(t: int, payload: bytes = b"") -> bytes:
     return b"CP" + bytes([t]) + len(payload).to_bytes(2, "little") + payload
 
 
+def utf8_clip(text: str, limit: int) -> bytes:
+    """Limit a device frame without splitting a multibyte character."""
+    raw = text.encode("utf-8")
+    if len(raw) <= limit:
+        return raw
+    return raw[:limit].decode("utf-8", errors="ignore").encode("utf-8")
+
+
 # ==========================================================================
 #  Windows 文本注入 (SendInput / 剪贴板)
 # ==========================================================================
@@ -493,6 +501,16 @@ class Session:
         self.t0 = 0
 
 
+async def recognition_heartbeat(writer, interval=10.0):
+    try:
+        while True:
+            await asyncio.sleep(interval)
+            writer.write(frame(R_STAT, "仍在识别，请稍候".encode("utf-8")))
+            await writer.drain()
+    except (asyncio.CancelledError, ConnectionError):
+        return
+
+
 async def handle(reader, writer, asr, inj, post, args, loop):
     peer = writer.get_extra_info("peername")
     print(f"[net] 设备接入 {peer}")
@@ -529,8 +547,15 @@ async def handle(reader, writer, asr, inj, post, args, loop):
                         pcm = np.frombuffer(bytes(s.rec), dtype="<i2")
                         s.rec = None
                         lang = None if (s.lang in (None, "auto")) else s.lang
-                        text, info = await loop.run_in_executor(
-                            None, asr.transcribe, pcm, lang, s.wm, post)
+                        writer.write(frame(R_STAT, "识别中，请稍候".encode("utf-8")))
+                        await writer.drain()
+                        heartbeat = asyncio.create_task(recognition_heartbeat(writer))
+                        try:
+                            text, info = await loop.run_in_executor(
+                                None, asr.transcribe, pcm, lang, s.wm, post)
+                        finally:
+                            heartbeat.cancel()
+                            await heartbeat
                         out, cmd = post.apply(text) if text else (None, None)
                         if cmd:
                             if cmd in ("ENTER", "BACKSPACE", "UNDO_LAST"):
@@ -544,11 +569,12 @@ async def handle(reader, writer, asr, inj, post, args, loop):
                         else:
                             shown = ""
                         print(f"  ▸ {info}\n  ▸ {shown or '(空)'}")
-                        writer.write(frame(R_TEXT, (shown or "(未识别)").encode("utf-8")[:900]))
-                        writer.write(frame(R_STAT, info.encode("utf-8")[:200]))
+                        writer.write(frame(R_TEXT, utf8_clip(shown or "(未识别)", 900)))
+                        writer.write(frame(R_STAT, utf8_clip(info, 200)))
                         await writer.drain()
                     else:
                         s.rec = None
+                        writer.write(frame(R_TEXT, "(未识别)".encode("utf-8")))
                         writer.write(frame(R_STAT, "太短, 已忽略".encode("utf-8")))
                         await writer.drain()
                 elif t == F_KEY:
